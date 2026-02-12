@@ -24,6 +24,7 @@ import android.os.Bundle;
 import android.util.Log;
 import android.util.Size;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.CompoundButton;
 import android.widget.RadioButton;
@@ -39,7 +40,13 @@ import com.google.ar.core.CameraConfigFilter;
 import com.google.ar.core.CameraIntrinsics;
 import com.google.ar.core.Config;
 import com.google.ar.core.Frame;
+import com.google.ar.core.HitResult;
+import com.google.ar.core.Plane;
+import com.google.ar.core.Point;
+import com.google.ar.core.Pose;
 import com.google.ar.core.Session;
+import com.google.ar.core.Trackable;
+import com.google.ar.core.TrackingState;
 import com.google.ar.core.examples.java.common.helpers.CameraPermissionHelper;
 import com.google.ar.core.examples.java.common.helpers.FullScreenHelper;
 import com.google.ar.core.examples.java.common.helpers.SnackbarHelper;
@@ -56,6 +63,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
@@ -69,6 +77,11 @@ public class ComputerVisionActivity extends AppCompatActivity implements GLSurfa
           + "\n\tUnrotated Field of View: (%.2f˚, %.2f˚)"
           + "\n\tRender frame time: %.1f ms (%.0ffps)"
           + "\n\tCPU image frame time: %.1f ms (%.0ffps)";
+  private static final String TAP_RESULT_TEXT_FORMAT =
+      "Tap image point: (%.1f, %.1f)"
+          + "\nRelative to phone (meters):"
+          + "\nX: %.3f Y: %.3f Z: %.3f"
+          + "\nDistance to phone: %.3f m";
   private static final float RADIANS_TO_DEGREES = (float) (180 / Math.PI);
 
   // This app demonstrates two approaches to obtaining image data accessible on CPU:
@@ -111,6 +124,12 @@ public class ComputerVisionActivity extends AppCompatActivity implements GLSurfa
 
   // Camera intrinsics text view.
   private TextView cameraIntrinsicsTextView;
+  private TextView tapResultTextView;
+
+  private final Object singleTapLock = new Object();
+  private boolean hasPendingTap = false;
+  private float pendingTapX;
+  private float pendingTapY;
 
   // The fields below are used for the GPU_DOWNLOAD image acquisition path.
   private final TextureReader textureReader = new TextureReader();
@@ -142,6 +161,7 @@ public class ComputerVisionActivity extends AppCompatActivity implements GLSurfa
     setContentView(R.layout.activity_main);
     surfaceView = findViewById(R.id.surfaceview);
     cameraIntrinsicsTextView = findViewById(R.id.camera_intrinsics_view);
+    tapResultTextView = findViewById(R.id.tap_result_view);
     surfaceView = findViewById(R.id.surfaceview);
     cvModeSwitch = (Switch) findViewById(R.id.switch_cv_mode);
     cvModeSwitch.setOnCheckedChangeListener(this::onCVModeChanged);
@@ -157,6 +177,7 @@ public class ComputerVisionActivity extends AppCompatActivity implements GLSurfa
     surfaceView.setRenderer(this);
     surfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
     surfaceView.setWillNotDraw(false);
+    surfaceView.setOnTouchListener(this::onSurfaceTapped);
 
     getLifecycle().addObserver(renderFrameTimeHelper);
     getLifecycle().addObserver(cpuImageFrameTimeHelper);
@@ -337,6 +358,8 @@ public class ComputerVisionActivity extends AppCompatActivity implements GLSurfa
             break;
         }
 
+        handleTap(frame, camera);
+
         // Update the camera intrinsics' text.
         runOnUiThread(() -> cameraIntrinsicsTextView.setText(getCameraIntrinsicsText(frame)));
       } catch (Exception t) {
@@ -344,6 +367,67 @@ public class ComputerVisionActivity extends AppCompatActivity implements GLSurfa
         Log.e(TAG, "Exception on the OpenGL thread", t);
       }
     }
+  }
+
+  private boolean onSurfaceTapped(View unusedView, MotionEvent motionEvent) {
+    if (motionEvent.getAction() == MotionEvent.ACTION_UP) {
+      synchronized (singleTapLock) {
+        pendingTapX = motionEvent.getX();
+        pendingTapY = motionEvent.getY();
+        hasPendingTap = true;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private void handleTap(Frame frame, Camera camera) {
+    float tapX;
+    float tapY;
+    synchronized (singleTapLock) {
+      if (!hasPendingTap) {
+        return;
+      }
+      tapX = pendingTapX;
+      tapY = pendingTapY;
+      hasPendingTap = false;
+    }
+
+    if (camera.getTrackingState() != TrackingState.TRACKING) {
+      runOnUiThread(() -> tapResultTextView.setText("Tracking paused, try again."));
+      return;
+    }
+
+    for (HitResult hit : frame.hitTest(tapX, tapY)) {
+      Trackable trackable = hit.getTrackable();
+      if (!(trackable instanceof Plane && ((Plane) trackable).isPoseInPolygon(hit.getHitPose()))
+          && !(trackable instanceof Point)) {
+        continue;
+      }
+
+      Pose relativePose = camera.getPose().inverse().compose(hit.getHitPose());
+      float[] translation = relativePose.getTranslation();
+      float distance =
+          (float)
+              Math.sqrt(
+                  translation[0] * translation[0]
+                      + translation[1] * translation[1]
+                      + translation[2] * translation[2]);
+      String tapResult =
+          String.format(
+              Locale.US,
+              TAP_RESULT_TEXT_FORMAT,
+              tapX,
+              tapY,
+              translation[0],
+              translation[1],
+              translation[2],
+              distance);
+      runOnUiThread(() -> tapResultTextView.setText(tapResult));
+      return;
+    }
+
+    runOnUiThread(() -> tapResultTextView.setText("No trackable hit, try another point."));
   }
 
   /* Demonstrates how to access a CPU image directly from ARCore. */
